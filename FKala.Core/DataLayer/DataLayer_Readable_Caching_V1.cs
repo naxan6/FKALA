@@ -312,81 +312,91 @@ namespace FKala.Core
             _workAvailable.Release();
         }
 
-        private void ProcessLines(IEnumerable<string> linesToProcess)
+        // Serialisiert ProcessLines ueber alle Threads (Insert-Queue-Consumer UND Flush-Aufrufe des
+        // Lesepfads). Ohne dieses Lock entscheiden zwei Threads aus demselben Wasserstand (#LatestEntries)
+        // und appenden in umgekehrter Reihenfolge in eine #-Datei -> Unsorted-Inversion (PROD 2026-12-03).
+        private readonly Lock _insertProcessLock = new();
+
+        internal void ProcessLines(IEnumerable<string> linesToProcess)
         {
             if (!linesToProcess.Any()) return;
 
-            var writesByFile = new Dictionary<string, List<string>>();
-            int processedCount = 0;
-
-            foreach (var kalaLinedata in linesToProcess.Order())
+            // CritSec: IsDelayedInsert-Entscheidung + Append muessen atomar gegen andere
+            // ProcessLines-Aufrufe sein (TOCTOU auf LatestEntries + Append-Reihenfolge).
+            lock (_insertProcessLock)
             {
-                try
+                var writesByFile = new Dictionary<string, List<string>>();
+                int processedCount = 0;
+
+                foreach (var kalaLinedata in linesToProcess.Order())
                 {
-                    ParseRawData(kalaLinedata, out string measurement, out ReadOnlySpan<char> datetime_yyyy_MM_ddTHH_mm_ss_fffffff, out string datetimeHHmmssfffffff, out string valueString);
-
-                    if (IsBlacklisted(measurement, false))
+                    try
                     {
-                        continue;
+                        ParseRawData(kalaLinedata, out string measurement, out ReadOnlySpan<char> datetime_yyyy_MM_ddTHH_mm_ss_fffffff, out string datetimeHHmmssfffffff, out string valueString);
+
+                        if (IsBlacklisted(measurement, false))
+                        {
+                            continue;
+                        }
+
+                        string filePath = GetInsertTargetFilepath(measurement, datetime_yyyy_MM_ddTHH_mm_ss_fffffff);
+
+                        if (IsDelayedInsert(measurement, datetime_yyyy_MM_ddTHH_mm_ss_fffffff))
+                        {
+                            DateOnly dt = new DateOnly(
+                                int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(0, 4)),
+                                int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(5, 2)),
+                                int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(8, 2))
+                            );
+                            CachingLayer.Mark2Invalidate(measurement, dt);
+                        }
+                        else
+                        {
+                            filePath = StorageAccess.SetSortMark(filePath, true);
+                        }
+
+                        var sb = stringBuilderPool.Get();
+                        sb.Clear();
+                        sb.Append(datetimeHHmmssfffffff);
+                        sb.Append(" ");
+                        sb.Append(valueString);
+                        var lineToWrite = sb.ToString();
+                        stringBuilderPool.Return(sb);
+
+                        if (!writesByFile.TryGetValue(filePath, out var lines))
+                        {
+                            lines = new List<string>();
+                            writesByFile[filePath] = lines;
+                        }
+                        lines.Add(lineToWrite);
+                        processedCount++;
                     }
-
-                    string filePath = GetInsertTargetFilepath(measurement, datetime_yyyy_MM_ddTHH_mm_ss_fffffff);
-
-                    if (IsDelayedInsert(measurement, datetime_yyyy_MM_ddTHH_mm_ss_fffffff))
+                    catch (Exception ex)
                     {
-                        DateOnly dt = new DateOnly(
-                            int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(0, 4)),
-                            int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(5, 2)),
-                            int.Parse(datetime_yyyy_MM_ddTHH_mm_ss_fffffff.Slice(8, 2))
-                        );
-                        CachingLayer.Mark2Invalidate(measurement, dt);
+                        LogException(ex, $"Processing line: '{kalaLinedata}'");
                     }
-                    else
-                    {
-                        filePath = StorageAccess.SetSortMark(filePath, true);
-                    }
-
-                    var sb = stringBuilderPool.Get();
-                    sb.Clear();
-                    sb.Append(datetimeHHmmssfffffff);
-                    sb.Append(" ");
-                    sb.Append(valueString);
-                    var lineToWrite = sb.ToString();
-                    stringBuilderPool.Return(sb);
-
-                    if (!writesByFile.TryGetValue(filePath, out var lines))
-                    {
-                        lines = new List<string>();
-                        writesByFile[filePath] = lines;
-                    }
-                    lines.Add(lineToWrite);
-                    processedCount++;
                 }
-                catch (Exception ex)
-                {
-                    LogException(ex, $"Processing line: '{kalaLinedata}'");
-                }
-            }
 
-            foreach (var kvp in writesByFile)
-            {
-                var filePath = kvp.Key;
-                var fileLines = kvp.Value;
-                BufferedWriterSvc.DoWrite(filePath, (writer) =>
+                foreach (var kvp in writesByFile)
                 {
-                    foreach (var line in fileLines)
+                    var filePath = kvp.Key;
+                    var fileLines = kvp.Value;
+                    BufferedWriterSvc.DoWrite(filePath, (writer) =>
                     {
-                        writer.Append(line);
-                        writer.AppendNewline();
-                    }
-                });
-            }
+                        foreach (var line in fileLines)
+                        {
+                            writer.Append(line);
+                            writer.AppendNewline();
+                        }
+                    });
+                }
 
-            // Track throughput
-            var now = DateTime.UtcNow;
-            for (int i = 0; i < processedCount; i++)
-            {
-                _processedItemsTimestamps.Enqueue(now);
+                // Track throughput
+                var now = DateTime.UtcNow;
+                for (int i = 0; i < processedCount; i++)
+                {
+                    _processedItemsTimestamps.Enqueue(now);
+                }
             }
         }
 
